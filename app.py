@@ -4,6 +4,9 @@ import pandas as pd
 import pickle
 import json
 import tensorflow as tf
+import pdfplumber
+import re
+from io import BytesIO
 from tensorflow import keras
 from tensorflow.keras import layers
 
@@ -234,6 +237,174 @@ def predict_multi():
 
 
 import os
+
+# ============================================================
+# Helper: parse CSV upload
+# ============================================================
+def parse_csv(file):
+    df = pd.read_csv(file)
+
+    # Cari kolom tanggal & amount (fleksibel terhadap nama kolom)
+    date_col = next((c for c in df.columns if c.lower() in ['date', 'tanggal', 'tgl']), None)
+    amount_col = next((c for c in df.columns if 'amount_rupiah' in c.lower()), None)
+    if amount_col is None:
+        amount_col = next((c for c in df.columns if 'amount' in c.lower() or 'jumlah' in c.lower() or 'nominal' in c.lower()), None)
+
+    if date_col is None or amount_col is None:
+        raise ValueError(f"Kolom tidak ditemukan. Kolom tersedia: {list(df.columns)}")
+
+    df['date_parsed'] = pd.to_datetime(df[date_col], errors='coerce')
+    df = df.dropna(subset=['date_parsed'])
+
+    transactions = []
+    for _, row in df.iterrows():
+        transactions.append({
+            "Year": int(row['date_parsed'].year),
+            "Month": int(row['date_parsed'].month),
+            "Amount_Rupiah": float(row[amount_col])
+        })
+    return transactions
+
+
+# ============================================================
+# Helper: parse PDF upload (rekening koran)
+# ============================================================
+def clean_cell(text):
+    if text is None:
+        return ''
+    return str(text).replace('\n', '').strip()
+
+
+def clean_amount(text):
+    text = clean_cell(text)
+    text = re.sub(r'[^\d.,\-]', '', text)
+    if ',' in text and '.' in text:
+        text = text.replace('.', '').replace(',', '.')
+    elif ',' in text:
+        text = text.replace(',', '')
+    elif text.count('.') > 1:
+        text = text.replace('.', '')
+    return float(text)
+
+
+def parse_pdf(file, max_pages=60):
+    transactions = []
+
+    with pdfplumber.open(file) as pdf:
+        # 1. Ambil header dari halaman pertama
+        first_table = pdf.pages[0].extract_tables()
+        if not first_table:
+            raise ValueError("Tidak ada tabel terdeteksi di halaman pertama PDF.")
+
+        header = [clean_cell(h).lower() for h in first_table[0][0]]
+
+        date_idx = next((i for i, h in enumerate(header) if 'date' in h or 'tanggal' in h), None)
+        amount_idx = next((i for i, h in enumerate(header) if 'amount_rupiah' in h), None)
+        if amount_idx is None:
+            amount_idx = next((i for i, h in enumerate(header) if 'amount' in h or 'nominal' in h or 'jumlah' in h), None)
+
+        if date_idx is None or amount_idx is None:
+            raise ValueError(f"Kolom 'date' / 'Amount_Rupiah' tidak ditemukan di header PDF: {header}")
+
+        # 2. Proses halaman: ambil halaman pertama + N halaman terakhir
+        total_pages = len(pdf.pages)
+        if total_pages > max_pages:
+            pages_to_process = [pdf.pages[0]] + list(pdf.pages[-(max_pages - 1):])
+        else:
+            pages_to_process = pdf.pages
+
+        for page in pages_to_process:
+            tables = page.extract_tables()
+            for table in tables:
+                for row in table:
+                    if row is None or len(row) <= max(date_idx, amount_idx):
+                        continue
+
+                    date_str = clean_cell(row[date_idx])
+                    amount_str = clean_cell(row[amount_idx])
+
+                    if not date_str or not amount_str:
+                        continue
+                    if date_str.lower() in ['date', 'tanggal']:  # skip header row
+                        continue
+
+                    try:
+                        parsed_date = pd.to_datetime(date_str, errors='coerce')
+                        amount = clean_amount(amount_str)
+                    except (ValueError, TypeError):
+                        continue
+
+                    if pd.isna(parsed_date):
+                        continue
+
+                    transactions.append({
+                        "Year": int(parsed_date.year),
+                        "Month": int(parsed_date.month),
+                        "Amount_Rupiah": amount
+                    })
+
+    if not transactions:
+        raise ValueError("Tidak ada transaksi yang terdeteksi dari PDF. Format tabel PDF mungkin tidak sesuai.")
+
+    return transactions
+
+
+# ============================================================
+# Endpoint: upload file (CSV / PDF) lalu langsung prediksi
+# ============================================================
+@app.route('/predict/upload', methods=['POST'])
+def predict_upload():
+    """
+    Terima file upload (CSV atau PDF) lewat form-data, key: 'file'
+    """
+    try:
+        if 'file' not in request.files:
+            return jsonify({"status": "error", "pesan": "Tidak ada file. Gunakan key 'file' di form-data."}), 400
+
+        file = request.files['file']
+        filename = file.filename.lower()
+
+        if filename.endswith('.csv'):
+            transactions = parse_csv(file)
+        elif filename.endswith('.pdf'):
+            transactions = parse_pdf(file)
+        else:
+            return jsonify({"status": "error", "pesan": "Format file harus .csv atau .pdf"}), 400
+
+        if not transactions:
+            return jsonify({"status": "error", "pesan": "Tidak ada data transaksi terbaca dari file."}), 400
+
+        # Proses sama seperti /predict
+        data_scaled, monthly = preprocess(transactions)
+
+        if len(data_scaled) < LOOKBACK:
+            return jsonify({
+                "status": "error",
+                "pesan": f"Data tidak cukup. Butuh minimal {LOOKBACK} bulan (setelah agregasi), dapat {len(data_scaled)} bulan."
+            }), 400
+
+        last_seq = data_scaled[-LOOKBACK:]
+        inp = last_seq[np.newaxis, :, :]
+
+        pred_scaled = model.predict(inp, verbose=0)[0, 0]
+        dummy = np.zeros((1, N_FEATURES))
+        dummy[0, TARGET_COL] = pred_scaled
+        pred_real = scaler.inverse_transform(dummy)[0, TARGET_COL]
+
+        last_date = monthly['ds'].iloc[-1]
+        next_month = last_date + pd.DateOffset(months=1)
+
+        return jsonify({
+            "status": "success",
+            "jumlah_transaksi_terbaca": len(transactions),
+            "rentang_data": f"{monthly['ds'].min().strftime('%B %Y')} - {monthly['ds'].max().strftime('%B %Y')}",
+            "prediksi_bulan": next_month.strftime("%B %Y"),
+            "prediksi_pengeluaran": round(float(pred_real), 2),
+            "formatted": f"Rp {pred_real:,.2f}"
+        })
+
+    except Exception as e:
+        return jsonify({"status": "error", "pesan": str(e)}), 500
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
